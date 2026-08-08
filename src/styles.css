@@ -19,7 +19,7 @@
  */
 
 @theme inline {
-  --font-display: "Space Grotesk", sans-serif;
+  --font-display: "Fraunces", Georgia, serif;
   --font-sans: "DM Sans", sans-serif;
   --shadow-glow: var(--shadow-glow);
   --shadow-card: var(--shadow-card);
@@ -50,6 +50,11 @@
   --color-input: var(--input);
   --color-ring: var(--ring);
   --color-ring-offset-background: var(--background);
+  --color-forest: var(--forest);
+  --color-mint: var(--mint);
+  --color-mint-deep: var(--mint-deep);
+  --color-lime: var(--lime);
+  --color-cream: var(--cream);
   --color-chart-1: var(--chart-1);
   --color-chart-2: var(--chart-2);
   --color-chart-3: var(--chart-3);
@@ -66,30 +71,36 @@
 }
 
 :root {
-  --radius: 0.75rem;
-  --background: oklch(0.16 0.03 258);
-  --foreground: oklch(0.97 0.005 250);
-  --card: oklch(0.21 0.035 259);
-  --card-foreground: oklch(0.97 0.005 250);
-  --popover: oklch(0.21 0.035 259);
-  --popover-foreground: oklch(0.97 0.005 250);
-  --primary: oklch(0.72 0.17 235);
-  --primary-foreground: oklch(0.16 0.03 258);
-  --secondary: oklch(0.24 0.04 260);
-  --secondary-foreground: oklch(0.97 0.005 250);
-  --muted: oklch(0.26 0.035 260);
-  --muted-foreground: oklch(0.72 0.03 255);
-  --accent: oklch(0.78 0.16 205);
-  --accent-foreground: oklch(0.16 0.03 258);
-  --destructive: oklch(0.62 0.22 22);
-  --destructive-foreground: oklch(0.98 0.005 250);
-  --border: oklch(1 0 0 / 12%);
-  --input: oklch(1 0 0 / 14%);
-  --ring: oklch(0.72 0.17 235);
-  --gradient-glow: radial-gradient(circle, oklch(0.72 0.17 235 / 0.45), transparent 65%);
-  --gradient-hero: linear-gradient(135deg, oklch(0.72 0.17 235), oklch(0.8 0.15 200));
-  --shadow-glow: 0 0 0 1px oklch(0.72 0.17 235 / 0.25), 0 30px 90px -20px oklch(0.72 0.17 235 / 0.45);
-  --shadow-card: 0 18px 50px -24px oklch(0.1 0.02 258 / 0.9);
+  --radius: 1rem;
+  --forest: oklch(0.32 0.06 155);
+  --mint: oklch(0.95 0.06 135);
+  --mint-deep: oklch(0.88 0.09 135);
+  --lime: oklch(0.94 0.19 110);
+  --cream: oklch(0.99 0.01 110);
+
+  --background: var(--forest);
+  --foreground: oklch(0.97 0.02 130);
+  --card: var(--mint);
+  --card-foreground: oklch(0.3 0.07 155);
+  --popover: var(--mint);
+  --popover-foreground: oklch(0.3 0.07 155);
+  --primary: oklch(0.3 0.07 155);
+  --primary-foreground: oklch(0.97 0.03 130);
+  --secondary: var(--mint-deep);
+  --secondary-foreground: oklch(0.3 0.07 155);
+  --muted: var(--mint-deep);
+  --muted-foreground: oklch(0.45 0.05 155);
+  --accent: var(--lime);
+  --accent-foreground: oklch(0.3 0.07 155);
+  --destructive: oklch(0.55 0.2 25);
+  --destructive-foreground: oklch(0.98 0.01 110);
+  --border: oklch(0.3 0.07 155 / 14%);
+  --input: oklch(0.3 0.07 155 / 20%);
+  --ring: oklch(0.3 0.07 155 / 40%);
+  --gradient-glow: radial-gradient(circle, oklch(0.94 0.19 110 / 0.5), transparent 65%);
+  --gradient-hero: linear-gradient(135deg, oklch(0.3 0.07 155), oklch(0.45 0.12 145));
+  --shadow-glow: 0 30px 90px -30px oklch(0.2 0.05 155 / 0.55);
+  --shadow-card: 0 18px 50px -28px oklch(0.2 0.05 155 / 0.5);
   --chart-1: oklch(0.646 0.222 41.116);
   --chart-2: oklch(0.6 0.118 184.704);
   --chart-3: oklch(0.398 0.07 227.392);
@@ -104,6 +115,7 @@
   --sidebar-border: oklch(0.929 0.013 255.508);
   --sidebar-ring: oklch(0.704 0.04 256.788);
 }
+
 
 .dark {
   --background: oklch(0.129 0.042 264.695);
@@ -153,23 +165,9 @@
 
 @utility bg-grid {
   background-image:
-    linear-gradient(to right, oklch(1 0 0 / 0.05) 1px, transparent 1px),
-    linear-gradient(to bottom, oklch(1 0 0 / 0.05) 1px, transparent 1px);
+    linear-gradient(to right, oklch(0.3 0.07 155 / 0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, oklch(0.3 0.07 155 / 0.06) 1px, transparent 1px);
   background-size: 56px 56px;
-}
-
-@utility bg-vignette {
-  background: radial-gradient(ellipse at center, transparent 45%, var(--background) 100%);
-}
-
-@utility bg-scanlines {
-  background-image: repeating-linear-gradient(
-    to bottom,
-    oklch(1 0 0 / 0.08) 0px,
-    oklch(1 0 0 / 0.08) 1px,
-    transparent 1px,
-    transparent 4px
-  );
 }
 
 @utility text-gradient {
@@ -185,5 +183,8 @@
   }
   h1, h2, h3 {
     font-family: var(--font-display);
+    font-weight: 600;
+    letter-spacing: -0.015em;
   }
 }
+
