@@ -458,3 +458,26 @@ cd <repository-name>
 npm i
 npm run dev
 ```
+
+## Running frontend + backend together
+
+The React app (Vite, on :5173) talks to the existing Python/FastAPI backend (on :8000)
+via the `/verify` and `/scan` proxy paths configured in `vite.config.ts`. Start both in
+separate terminals:
+
+```sh
+# Terminal 1 — backend (FastAPI)
+cd backend
+python3 -m venv .venv && source .venv/bin/activate   # first time only
+pip install -r requirements.txt                       # first time only
+uvicorn backend:app --reload --port 8000
+
+# Terminal 2 — frontend (Vite + Bun)
+bun install                                            # first time only
+bun run dev
+```
+
+Then open http://localhost:5173. The frontend never talks to :8000 directly — the Vite
+dev proxy forwards `/verify/*` and `/scan/*` requests to the backend, so there's no CORS
+issue and no hardcoded backend URL in the frontend code. The backend also allows
+`http://localhost:5173` via CORS as a fallback for direct requests.

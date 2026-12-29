@@ -77,14 +77,28 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: "Firstpass — Security scans for people who ship" },
-      { name: "description", content: "Automated security scanning for solo founders, freelancers and vibe coders." },
-      { name: "author", content: "Firstpass" },
-      { property: "og:title", content: "Firstpass — Security scans for people who ship" },
-      { property: "og:description", content: "Automated security scanning for solo founders, freelancers and vibe coders." },
+      { title: "FirstPass – Automated Website Security Scanner" },
+      {
+        name: "description",
+        content:
+          "Automated website security scanning that helps identify security misconfigurations and potential vulnerabilities.",
+      },
+      { name: "author", content: "FirstPass" },
+      { property: "og:site_name", content: "FirstPass" },
+      { property: "og:title", content: "FirstPass – Automated Website Security Scanner" },
+      {
+        property: "og:description",
+        content:
+          "Automated website security scanning that helps identify security misconfigurations and potential vulnerabilities.",
+      },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
-      { name: "twitter:site", content: "@Lovable" },
+      { name: "twitter:title", content: "FirstPass – Automated Website Security Scanner" },
+      {
+        name: "twitter:description",
+        content:
+          "Automated website security scanning that helps identify security misconfigurations and potential vulnerabilities.",
+      },
     ],
     links: [
       {
@@ -97,7 +111,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
         rel: "stylesheet",
         href: "https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600;9..144,700&family=DM+Sans:wght@400;500;700&display=swap",
       },
-
+      { rel: "icon", href: "/favicon.svg", type: "image/svg+xml" },
       { rel: "icon", href: "/favicon.ico", type: "image/x-icon" },
     ],
   }),

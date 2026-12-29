@@ -1,0 +1,439 @@
+"""Web backend for pentest-recon — with MANDATORY domain-ownership verification.
+
+Flow:
+  1. POST /verify/start  {domain}      -> returns a token + how to prove ownership
+  2. (user adds DNS TXT record OR uploads the file to their site)
+  3. POST /verify/check  {domain}      -> confirms ownership, marks domain verified
+  4. POST /scan          {domain,...}  -> ONLY runs if domain is verified
+  5. GET  /scan/{id}                   -> status + live progress + report
+
+Why verification is non-negotiable: without it, this becomes a service that lets
+anyone attack any site through your server — that's unauthorized access, and you
+(the operator) are liable. Ownership proof is what makes each scan authorized.
+
+Run:  uvicorn backend:app --reload
+"""
+
+import asyncio
+from datetime import datetime, timezone
+import os
+import secrets
+import uuid
+from urllib.parse import urlparse
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()          # reads .env so ANTHROPIC_API_KEY is set automatically
+except ImportError:
+    pass
+
+import dns.resolver
+import httpx
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+import pentest_recon as P  # your single-file server; we call its functions directly
+
+app = FastAPI(title="pentest-recon web")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# --- simple in-memory stores (swap for a real DB in production) -------------
+VERIFY_TOKENS: dict[str, str] = {}     # domain -> token (pending)
+VERIFIED: set[str] = set()             # domains proven owned
+SCANS: dict[str, dict] = {}            # scan_id -> scan state & report
+_scan_lock = asyncio.Lock()            # serialize scans (tool has one global scope)
+
+STEP_DEFS = [
+    ("resolving_domain", "Resolving domain"),
+    ("crawling_routes", "Crawling public routes"),
+    ("exposed_secrets", "Testing for exposed secrets"),
+    ("access_control", "Checking access control"),
+    ("compiling_report", "Compiling report"),
+]
+
+
+def _initial_steps() -> list[dict]:
+    return [
+        {"id": sid, "label": label, "status": "pending", "detail": None}
+        for sid, label in STEP_DEFS
+    ]
+
+
+def _domain(raw: str) -> str:
+    raw = raw.strip()
+    host = urlparse(raw).hostname if "://" in raw else raw.split("/")[0]
+    return (host or "").lower().rstrip(".")
+
+
+def _normalize_severity(raw: str | None) -> str:
+    s = (raw or "info").strip().lower()
+    if s in ("critical", "crit"):
+        return "critical"
+    if s in ("high",):
+        return "high"
+    if s in ("medium", "med", "moderate"):
+        return "medium"
+    if s in ("low",):
+        return "low"
+    return "info"
+
+
+def _compute_posture(status: str, severity_counts: dict[str, int],
+                     checks_failed: int, checks_completed: int) -> str:
+    if status == "error":
+        return "Scan failed"
+    if status == "incomplete" or checks_failed > 0 or checks_completed == 0:
+        return "Scan incomplete"
+    if severity_counts.get("critical", 0) > 0:
+        return "Critical issues found"
+    if severity_counts.get("high", 0) > 0:
+        return "High-risk issues found"
+    if severity_counts.get("medium", 0) > 0 or severity_counts.get("low", 0) > 0:
+        return "Issues requiring attention"
+    return "No issues detected in completed checks"
+
+
+def _extract_structured_findings(summary: dict, target: str) -> list[dict]:
+    """Build structured findings directly from real scan results."""
+    findings: list[dict] = []
+
+    # 1. Confirmed XSS (Critical)
+    ac = summary.get("active_candidates") or {}
+    for x in ac.get("confirmed_xss") or []:
+        findings.append({
+            "title": f"Confirmed Cross-Site Scripting (XSS) on {x.get('parameter', 'parameter')}",
+            "severity": "Critical",
+            "affected_url": x.get("url") or target,
+            "what": f"Executable XSS payload confirmed in browser for parameter `{x.get('parameter', '?')}`.",
+            "why": "Attackers can execute arbitrary JavaScript in victims' browsers, hijack sessions, or exfiltrate data.",
+            "fix": "Context-aware output encoding and strict Content-Security-Policy (CSP) headers.",
+            "evidence": x.get("payload") or x.get("evidence"),
+        })
+
+    # 2. Nuclei findings
+    for n in summary.get("nuclei") or []:
+        if not isinstance(n, dict):
+            continue
+        sev = _normalize_severity(n.get("severity")).capitalize()
+        if sev == "Info":
+            sev = "Informational"
+        findings.append({
+            "title": n.get("name") or n.get("template_id") or "Automated vulnerability finding",
+            "severity": sev,
+            "affected_url": n.get("matched_at") or target,
+            "what": n.get("description") or f"Detected by automated template `{n.get('template_id', 'nuclei')}`.",
+            "why": "Automated vulnerability signatures indicate a known misconfiguration or exposure.",
+            "fix": n.get("remediation") or "Review the affected endpoint and apply vendor/framework hardening.",
+            "evidence": n.get("matched_at"),
+        })
+
+    # 3. Exposed secrets in JS / deep secrets
+    for sec in (summary.get("js_secrets") or []) + (summary.get("deep_secrets") or []):
+        if not isinstance(sec, dict):
+            continue
+        findings.append({
+            "title": f"Potential exposed secret: {sec.get('type', 'Credential')}",
+            "severity": "High",
+            "affected_url": sec.get("url") or sec.get("file") or target,
+            "what": f"A {sec.get('type', 'secret pattern')} was detected in client-accessible assets.",
+            "why": "Exposed credentials or tokens in public JS can grant unauthorized access to APIs or services.",
+            "fix": "Revoke and rotate the exposed credential immediately and move secrets to server-side environment variables.",
+            "evidence": sec.get("match_redacted") or sec.get("file"),
+        })
+
+    # 4. Missing security headers
+    hdr = summary.get("headers") or {}
+    missing = hdr.get("missing") or []
+    if missing:
+        findings.append({
+            "title": "Missing HTTP security headers",
+            "severity": "Medium",
+            "affected_url": target,
+            "what": f"Missing recommended security headers: {', '.join(missing)}.",
+            "why": "Missing security headers weaken browser-side protections against clickjacking, MIME sniffing, and XSS.",
+            "fix": f"Configure your web server or CDN to send: {', '.join(missing)}.",
+            "evidence": ", ".join(missing),
+        })
+
+    return findings
+
+
+def _calculate_progress(steps: list[dict], status: str) -> int:
+    if status == "done":
+        return 100
+    total = len(steps) or 1
+    finished = sum(1 for st in steps if st["status"] in ("completed", "failed", "skipped"))
+    # Never report 100% until status is explicitly "done"
+    return min(95, int((finished / total) * 100))
+
+
+class DomainIn(BaseModel):
+    domain: str
+
+
+class ScanIn(BaseModel):
+    domain: str
+    out_of_scope: list[str] = []
+    active_scan: bool = False   # off by default: recon + nuclei, no injection probing
+
+
+# --- ownership verification -------------------------------------------------
+
+@app.post("/verify/start")
+def verify_start(body: DomainIn):
+    d = _domain(body.domain)
+    if not d:
+        raise HTTPException(400, "Invalid domain.")
+    token = "pentest-verify=" + secrets.token_hex(16)
+    VERIFY_TOKENS[d] = token
+    return {
+        "domain": d,
+        "token": token,
+        "methods": {
+            "dns_txt": {"record": f"_pentest-verify.{d}", "type": "TXT",
+                        "value": token},
+            "file": {"url": f"https://{d}/.well-known/pentest-verify.txt",
+                     "contents": token},
+        },
+        "note": "Add EITHER the DNS TXT record OR host the file, then call "
+                "/verify/check. This proves you control the domain.",
+    }
+
+
+@app.post("/verify/check")
+async def verify_check(body: DomainIn):
+    d = _domain(body.domain)
+    token = VERIFY_TOKENS.get(d)
+    if not token:
+        raise HTTPException(400, "Call /verify/start first.")
+    # method 1: DNS TXT
+    try:
+        for r in dns.resolver.resolve(f"_pentest-verify.{d}", "TXT"):
+            if token in r.to_text().strip('"'):
+                VERIFIED.add(d)
+                return {"domain": d, "verified": True, "method": "dns_txt"}
+    except Exception:
+        pass
+    # method 2: well-known file (do not follow redirects to prevent auth bypass)
+    try:
+        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as c:
+            resp = await c.get(f"https://{d}/.well-known/pentest-verify.txt")
+        if resp.status_code == 200 and token in resp.text:
+            VERIFIED.add(d)
+            return {"domain": d, "verified": True, "method": "file"}
+    except Exception:
+        pass
+    return {"domain": d, "verified": False,
+            "note": "Not found yet — DNS can take a few minutes to propagate. "
+                    "Confirm the record/file matches exactly, then retry."}
+
+
+# --- gated scan -------------------------------------------------------------
+
+async def _run_scan(scan_id: str, domain: str, out_of_scope: list[str],
+                    active: bool):
+    async with _scan_lock:  # tool has a single global scope; run one at a time
+        scan_state = SCANS[scan_id]
+        try:
+            scan_state["status"] = "running"
+            scan_state["logs"].append(f"> target: {domain}")
+            P.set_scope(f"web-{domain}", in_scope=[domain],
+                        out_of_scope=out_of_scope)
+            target = f"https://{domain}"
+
+            async def progress_cb(event: str, data: dict):
+                step_id = data.get("step")
+                msg = data.get("message")
+                if msg:
+                    scan_state["logs"].append(f"> {msg}")
+                if "routes_discovered" in data:
+                    scan_state["routes_discovered"] = data["routes_discovered"]
+                for st in scan_state["steps"]:
+                    if st["id"] == step_id:
+                        if event == "step_start":
+                            st["status"] = "running"
+                        elif event == "step_done":
+                            st["status"] = data.get("status", "completed")
+                            st["detail"] = msg
+                scan_state["progress"] = _calculate_progress(
+                    scan_state["steps"], scan_state["status"]
+                )
+
+            await P.run_full_recon(
+                target, active_scan=active, progress_cb=progress_cb
+            )
+
+            # Step 5: Compiling report
+            for st in scan_state["steps"]:
+                if st["id"] == "compiling_report":
+                    st["status"] = "running"
+            scan_state["logs"].append("> Compiling security report")
+            scan_state["progress"] = _calculate_progress(
+                scan_state["steps"], scan_state["status"]
+            )
+
+            report = P.generate_report(target)
+            rows = P.latest_by_tool(target, "full_recon", 1)
+            summary = rows[0]["parsed"] if rows else {}
+
+            structured_findings = _extract_structured_findings(summary, target)
+
+            # Optional plain-English enrichment via explainer
+            if os.getenv("ANTHROPIC_API_KEY") and summary:
+                try:
+                    import explainer
+                    explained = await asyncio.to_thread(
+                        explainer.explain_report, summary)
+                    if isinstance(explained, list) and explained:
+                        # Merge explained items if they don't duplicate
+                        existing_titles = {f["title"] for f in structured_findings}
+                        for item in explained:
+                            if isinstance(item, dict) and item.get("title") not in existing_titles:
+                                structured_findings.append({
+                                    "title": item.get("title", "Finding"),
+                                    "severity": item.get("severity", "Medium"),
+                                    "affected_url": item.get("affected_url") or target,
+                                    "what": item.get("what", ""),
+                                    "why": item.get("why", ""),
+                                    "fix": item.get("fix", ""),
+                                    "evidence": item.get("evidence"),
+                                })
+                except Exception as e:  # noqa: BLE001
+                    scan_state["logs"].append(f"> Explainer skipped: {e}")
+
+            # Tally check statuses
+            check_results = summary.get("check_results") or {}
+            checks_completed = sum(1 for v in check_results.values() if v == "completed")
+            checks_failed = sum(1 for v in check_results.values() if v == "failed")
+            checks_skipped = sum(1 for v in check_results.values() if v == "skipped")
+
+            # Tally routes
+            content_routes = [
+                c.get("path") or c.get("url")
+                for c in (summary.get("content") or [])
+                if isinstance(c, dict) and (c.get("path") or c.get("url"))
+            ]
+            endpoint_routes = [u for u in (summary.get("endpoints") or []) if isinstance(u, str)]
+            all_routes = sorted(set(content_routes) | set(endpoint_routes))
+
+            # Tally severities
+            sev_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+            for f in structured_findings:
+                sev_key = _normalize_severity(f.get("severity"))
+                sev_counts[sev_key] = sev_counts.get(sev_key, 0) + 1
+
+            for st in scan_state["steps"]:
+                if st["id"] == "compiling_report":
+                    st["status"] = "completed"
+                    checks_completed += 1
+
+            final_status = "incomplete" if checks_failed > 0 else "done"
+            posture = _compute_posture(
+                final_status, sev_counts, checks_failed, checks_completed
+            )
+
+            scan_state.update(
+                status=final_status,
+                progress=100 if final_status == "done" else _calculate_progress(scan_state["steps"], final_status),
+                report=report.get("markdown"),
+                explained=structured_findings,
+                findings=structured_findings,
+                severity_counts=sev_counts,
+                checks_completed=checks_completed,
+                checks_failed=checks_failed,
+                checks_skipped=checks_skipped,
+                routes_discovered=len(all_routes),
+                routes_list=all_routes[:200],
+                posture=posture,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+            )
+            scan_state["logs"].append(f"> Scan finished ({final_status})")
+        except Exception as e:  # noqa: BLE001
+            for st in scan_state["steps"]:
+                if st["status"] == "running":
+                    st["status"] = "failed"
+                    st["detail"] = str(e)
+            scan_state.update(
+                status="error",
+                error=str(e),
+                posture="Scan failed",
+                timestamp=datetime.now(timezone.utc).isoformat(),
+            )
+            scan_state["logs"].append(f"> Scan failed: {e}")
+
+
+@app.post("/scan")
+async def scan(body: ScanIn):
+    d = _domain(body.domain)
+    if not d:
+        raise HTTPException(400, "Invalid domain.")
+    if d not in VERIFIED:
+        raise HTTPException(
+            403, "Domain not verified. Prove ownership via /verify/start + "
+                 "/verify/check before scanning. This is required — scanning a "
+                 "domain you don't control is unauthorized.")
+    scan_id = uuid.uuid4().hex[:12]
+    SCANS[scan_id] = {
+        "scan_id": scan_id,
+        "status": "queued",
+        "domain": d,
+        "out_of_scope": body.out_of_scope,
+        "progress": 0,
+        "steps": _initial_steps(),
+        "logs": [f"> Queued scan for {d}"],
+        "routes_discovered": 0,
+        "routes_list": [],
+        "checks_completed": 0,
+        "checks_failed": 0,
+        "checks_skipped": 0,
+        "findings": [],
+        "explained": [],
+        "severity_counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0},
+        "posture": "Scan incomplete",
+        "report": None,
+        "error": None,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    asyncio.create_task(_run_scan(scan_id, d, body.out_of_scope,
+                                   body.active_scan))
+    return {"scan_id": scan_id, "status": "queued"}
+
+
+@app.get("/scan/{scan_id}")
+def scan_status(scan_id: str):
+    s = SCANS.get(scan_id)
+    if not s:
+        raise HTTPException(404, "Unknown scan id.")
+    return s
+
+
+@app.get("/scan/{scan_id}/export")
+def export_report(scan_id: str):
+    s = SCANS.get(scan_id)
+    if not s:
+        raise HTTPException(404, "Unknown scan id.")
+    if s["status"] in ("queued", "running"):
+        raise HTTPException(409, "Scan is still in progress. Export is available after completion.")
+    return {
+        "scan_id": scan_id,
+        "target": s["domain"],
+        "timestamp": s.get("timestamp"),
+        "status": s["status"],
+        "posture": s.get("posture"),
+        "checks": {
+            "completed": s.get("checks_completed", 0),
+            "failed": s.get("checks_failed", 0),
+            "skipped": s.get("checks_skipped", 0),
+        },
+        "routes_discovered": s.get("routes_discovered", 0),
+        "routes": s.get("routes_list", []),
+        "severity_counts": s.get("severity_counts", {}),
+        "findings": s.get("findings", []),
+        "markdown": s.get("report"),
+    }
