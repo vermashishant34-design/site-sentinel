@@ -41,13 +41,13 @@ Modern web applications are often shipped quickly by small teams or solo builder
 
 ## Technology Stack
 
-| Layer | Technologies |
-|---|---|
-| **Frontend** | React 19, TypeScript, TanStack Start, TanStack Router, TanStack Query, Tailwind CSS v4, Lucide React, GSAP |
-| **Backend** | Python 3.13, FastAPI, Uvicorn, Pydantic, HTTPX, dnspython, python-dotenv |
+| Layer                   | Technologies                                                                                                                            |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| **Frontend**            | React 19, TypeScript, TanStack Start, TanStack Router, TanStack Query, Tailwind CSS v4, Lucide React, GSAP                              |
+| **Backend**             | Python 3.13, FastAPI, Uvicorn, Pydantic, HTTPX, dnspython, python-dotenv                                                                |
 | **Security & Scanning** | `pentest_recon.py` (custom recon & active check orchestrator), BeautifulSoup4, Playwright, Anthropic SDK (optional finding explanation) |
-| **Storage** | In-memory Python dictionaries (`VERIFY_TOKENS`, `VERIFIED`, `SCANS`) in `backend/backend.py` |
-| **Development Tools** | Vite, ESLint, Prettier, `unittest` + FastAPI `TestClient` |
+| **Storage**             | In-memory Python dictionaries (`VERIFY_TOKENS`, `VERIFIED`, `SCANS`) in `backend/backend.py`                                            |
+| **Development Tools**   | Vite, ESLint, Prettier, `unittest` + FastAPI `TestClient`                                                                               |
 
 ## Project Architecture
 
@@ -125,9 +125,9 @@ npm run build
 
 The backend loads environment variables from `.env` via `python-dotenv` if present.
 
-| Variable | Required | Description |
-|---|---|---|
-| `ANTHROPIC_API_KEY` | No | Optional API key used by `backend/explainer.py` to generate additional plain-English finding explanations. When unset, structured findings are still extracted directly from scan results. |
+| Variable            | Required | Description                                                                                                                                                                                |
+| ------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ANTHROPIC_API_KEY` | No       | Optional API key used by `backend/explainer.py` to generate additional plain-English finding explanations. When unset, structured findings are still extracted directly from scan results. |
 
 Never commit `.env` files or real API keys to version control.
 
@@ -154,8 +154,8 @@ Never commit `.env` files or real API keys to version control.
 
 ## Screenshots
 
-| Scan Configuration | Live Scan Progress | Security Report |
-|---|---|---|
+| Scan Configuration        | Live Scan Progress                | Security Report                   |
+| ------------------------- | --------------------------------- | --------------------------------- |
 | ![Scan Form](v2-form.png) | ![Live Scanning](v2-scanning.png) | ![Security Report](v2-report.png) |
 
 ## Future Improvements

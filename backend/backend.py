@@ -15,9 +15,15 @@ Run:  uvicorn backend:app --reload
 """
 
 import asyncio
+from collections import defaultdict, deque
 from datetime import datetime, timezone
+import hashlib
+import hmac
+import ipaddress
 import os
 import secrets
+import socket
+import time
 import uuid
 from urllib.parse import urlparse
 
@@ -29,19 +35,35 @@ except ImportError:
 
 import dns.resolver
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 import pentest_recon as P  # your single-file server; we call its functions directly
 
-app = FastAPI(title="pentest-recon web")
+app = FastAPI(title="FirstPass Security Scanner API")
+
+_cors_origins = [
+    o.strip()
+    for o in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://localhost:3000").split(",")
+    if o.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-Scan-Token", "Authorization"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 # --- simple in-memory stores (swap for a real DB in production) -------------
 VERIFY_TOKENS: dict[str, str] = {}     # domain -> token (pending)
@@ -67,8 +89,74 @@ def _initial_steps() -> list[dict]:
 
 def _domain(raw: str) -> str:
     raw = raw.strip()
-    host = urlparse(raw).hostname if "://" in raw else raw.split("/")[0]
+    if not raw:
+        return ""
+    if "://" in raw:
+        parsed = urlparse(raw)
+        if parsed.scheme not in ("http", "https"):
+            return ""
+        host = parsed.hostname
+    else:
+        host = raw.split("/")[0].split(":")[0]
     return (host or "").lower().rstrip(".")
+
+
+def _is_blocked_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _validate_public_domain(domain: str) -> str:
+    if not domain or len(domain) > 253:
+        raise HTTPException(400, "Invalid domain.")
+    if domain in ("localhost", "ip6-localhost") or domain.endswith((".local", ".internal", ".localhost")):
+        raise HTTPException(400, "Local and internal hostnames are not permitted.")
+    # Block literal IP addresses
+    try:
+        ipaddress.ip_address(domain)
+        raise HTTPException(400, "IP addresses are not permitted; provide a public domain name.")
+    except ValueError:
+        pass
+    # Resolve DNS and block any private/loopback/link-local/metadata IPs (SSRF protection)
+    try:
+        infos = socket.getaddrinfo(domain, None)
+    except socket.gaierror:
+        raise HTTPException(400, "Domain could not be resolved.")
+    resolved_ips = {info[4][0] for info in infos if info[4]}
+    if not resolved_ips:
+        raise HTTPException(400, "Domain did not resolve to any IP address.")
+    for ip_str in resolved_ips:
+        if _is_blocked_ip(ip_str):
+            raise HTTPException(400, "Target resolves to a restricted or private network address.")
+    return domain
+
+
+_RATE_LIMIT_WINDOW = 60.0
+_RATE_LIMIT_MAX = int(os.getenv("RATE_LIMIT_PER_MINUTE", "30"))
+_RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
+MAX_QUEUED_SCANS = int(os.getenv("MAX_QUEUED_SCANS", "10"))
+SCAN_TIMEOUT_SECONDS = int(os.getenv("SCAN_TIMEOUT_SECONDS", "300"))
+
+
+def _enforce_rate_limit(request: Request):
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    bucket = _RATE_BUCKETS[client_ip]
+    while bucket and now - bucket[0] > _RATE_LIMIT_WINDOW:
+        bucket.popleft()
+    if len(bucket) >= _RATE_LIMIT_MAX:
+        raise HTTPException(429, "Rate limit exceeded. Please wait before making more requests.")
+    bucket.append(now)
 
 
 def _normalize_severity(raw: str | None) -> str:
@@ -185,11 +273,15 @@ class ScanIn(BaseModel):
 
 # --- ownership verification -------------------------------------------------
 
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
 @app.post("/verify/start")
-def verify_start(body: DomainIn):
-    d = _domain(body.domain)
-    if not d:
-        raise HTTPException(400, "Invalid domain.")
+def verify_start(body: DomainIn, request: Request):
+    _enforce_rate_limit(request)
+    d = _validate_public_domain(_domain(body.domain))
     token = "pentest-verify=" + secrets.token_hex(16)
     VERIFY_TOKENS[d] = token
     return {
@@ -207,8 +299,9 @@ def verify_start(body: DomainIn):
 
 
 @app.post("/verify/check")
-async def verify_check(body: DomainIn):
-    d = _domain(body.domain)
+async def verify_check(body: DomainIn, request: Request):
+    _enforce_rate_limit(request)
+    d = _validate_public_domain(_domain(body.domain))
     token = VERIFY_TOKENS.get(d)
     if not token:
         raise HTTPException(400, "Call /verify/start first.")
@@ -265,8 +358,11 @@ async def _run_scan(scan_id: str, domain: str, out_of_scope: list[str],
                     scan_state["steps"], scan_state["status"]
                 )
 
-            await P.run_full_recon(
-                target, active_scan=active, progress_cb=progress_cb
+            await asyncio.wait_for(
+                P.run_full_recon(
+                    target, active_scan=active, progress_cb=progress_cb
+                ),
+                timeout=SCAN_TIMEOUT_SECONDS,
             )
 
             # Step 5: Compiling report
@@ -369,18 +465,23 @@ async def _run_scan(scan_id: str, domain: str, out_of_scope: list[str],
 
 
 @app.post("/scan")
-async def scan(body: ScanIn):
-    d = _domain(body.domain)
-    if not d:
-        raise HTTPException(400, "Invalid domain.")
+async def scan(body: ScanIn, request: Request):
+    _enforce_rate_limit(request)
+    d = _validate_public_domain(_domain(body.domain))
+    active_count = sum(1 for s in SCANS.values() if s["status"] in ("queued", "running"))
+    if active_count >= MAX_QUEUED_SCANS:
+        raise HTTPException(429, "Too many scans in progress. Please try again later.")
     if d not in VERIFIED:
         raise HTTPException(
             403, "Domain not verified. Prove ownership via /verify/start + "
                  "/verify/check before scanning. This is required — scanning a "
                  "domain you don't control is unauthorized.")
     scan_id = uuid.uuid4().hex[:12]
+    scan_token = secrets.token_urlsafe(24)
+    scan_token_hash = hashlib.sha256(scan_token.encode("utf-8")).hexdigest()
     SCANS[scan_id] = {
         "scan_id": scan_id,
+        "_token_hash": scan_token_hash,
         "status": "queued",
         "domain": d,
         "out_of_scope": body.out_of_scope,
@@ -402,22 +503,36 @@ async def scan(body: ScanIn):
     }
     asyncio.create_task(_run_scan(scan_id, d, body.out_of_scope,
                                    body.active_scan))
-    return {"scan_id": scan_id, "status": "queued"}
+    return {"scan_id": scan_id, "status": "queued", "scan_token": scan_token}
 
 
-@app.get("/scan/{scan_id}")
-def scan_status(scan_id: str):
+def _authorize_scan_access(scan_id: str, request: Request) -> dict:
+    token = request.headers.get("X-Scan-Token")
+    if not token:
+        auth = request.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+    if not token:
+        raise HTTPException(401, "Missing scan authorization token.")
     s = SCANS.get(scan_id)
     if not s:
         raise HTTPException(404, "Unknown scan id.")
+    expected_hash = s.get("_token_hash", "")
+    provided_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    if not expected_hash or not hmac.compare_digest(provided_hash, expected_hash):
+        raise HTTPException(403, "Invalid scan authorization token.")
     return s
 
 
+@app.get("/scan/{scan_id}")
+def scan_status(scan_id: str, request: Request):
+    s = _authorize_scan_access(scan_id, request)
+    return {k: v for k, v in s.items() if k != "_token_hash"}
+
+
 @app.get("/scan/{scan_id}/export")
-def export_report(scan_id: str):
-    s = SCANS.get(scan_id)
-    if not s:
-        raise HTTPException(404, "Unknown scan id.")
+def export_report(scan_id: str, request: Request):
+    s = _authorize_scan_access(scan_id, request)
     if s["status"] in ("queued", "running"):
         raise HTTPException(409, "Scan is still in progress. Export is available after completion.")
     return {

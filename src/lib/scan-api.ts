@@ -82,11 +82,16 @@ export const scanApi = {
       },
     ),
   startScan: (domain: string, out_of_scope: string[]) =>
-    request<{ scan_id: string; status: string }>("/scan", {
+    request<{ scan_id: string; status: string; scan_token: string }>("/scan", {
       method: "POST",
       body: JSON.stringify({ domain, out_of_scope, active_scan: true }),
     }),
-  getScan: (scanId: string) => request<ScanResult>(`/scan/${encodeURIComponent(scanId)}`),
-  exportReport: (scanId: string) =>
-    request<Record<string, unknown>>(`/scan/${encodeURIComponent(scanId)}/export`),
+  getScan: (scanId: string, scanToken: string) =>
+    request<ScanResult>(`/scan/${encodeURIComponent(scanId)}`, {
+      headers: { "X-Scan-Token": scanToken },
+    }),
+  exportReport: (scanId: string, scanToken: string) =>
+    request<Record<string, unknown>>(`/scan/${encodeURIComponent(scanId)}/export`, {
+      headers: { "X-Scan-Token": scanToken },
+    }),
 };

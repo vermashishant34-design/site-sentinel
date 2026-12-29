@@ -109,6 +109,7 @@ function Scan() {
   const [domain, setDomain] = useState("");
   const [outOfScope, setOutOfScope] = useState("");
   const [scanId, setScanId] = useState<string>();
+  const [scanToken, setScanToken] = useState<string>();
   const [scanData, setScanData] = useState<ScanResult>();
   const [findings, setFindings] = useState<Finding[]>([]);
   const [error, setError] = useState<string>();
@@ -122,12 +123,12 @@ function Scan() {
   const navigate = useNavigate();
 
   useEffect(() => {
-    if (stage !== "scanning" || !scanId) return;
+    if (stage !== "scanning" || !scanId || !scanToken) return;
 
     let cancelled = false;
     const poll = async () => {
       try {
-        const result = await scanApi.getScan(scanId);
+        const result = await scanApi.getScan(scanId, scanToken);
         if (cancelled) return;
         setScanData(result);
         if (result.status === "done" || result.status === "incomplete") {
@@ -151,7 +152,7 @@ function Scan() {
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [navigate, scanId, stage]);
+  }, [navigate, scanId, scanToken, stage]);
 
   const scopeList = outOfScope
     .split("\n")
@@ -176,13 +177,15 @@ function Scan() {
     setError(undefined);
     setIsSubmitting(true);
     try {
-      const { scan_id } = await scanApi.startScan(cleanDomain, scopeList);
+      const { scan_id, scan_token } = await scanApi.startScan(cleanDomain, scopeList);
       setScanId(scan_id);
+      setScanToken(scan_token);
       setScanData(undefined);
       setStage("scanning");
       navigate({ to: "/scan", search: { scan_id } as never });
     } catch (requestError) {
-      const msg = requestError instanceof Error ? requestError.message : "Unable to start the scan.";
+      const msg =
+        requestError instanceof Error ? requestError.message : "Unable to start the scan.";
       if (msg.toLowerCase().includes("not verified")) {
         try {
           const v = await scanApi.startVerification(cleanDomain);
@@ -211,12 +214,16 @@ function Scan() {
     try {
       const check = await scanApi.checkVerification(cleanDomain);
       if (!check.verified) {
-        setError(check.note || "Verification token not found yet. Confirm DNS TXT or well-known file and retry.");
+        setError(
+          check.note ||
+            "Verification token not found yet. Confirm DNS TXT or well-known file and retry.",
+        );
         return;
       }
       setVerifyInfo(undefined);
-      const { scan_id } = await scanApi.startScan(cleanDomain, scopeList);
+      const { scan_id, scan_token } = await scanApi.startScan(cleanDomain, scopeList);
       setScanId(scan_id);
+      setScanToken(scan_token);
       setScanData(undefined);
       setStage("scanning");
       navigate({ to: "/scan", search: { scan_id } as never });
@@ -228,10 +235,11 @@ function Scan() {
   }
 
   async function handleExport() {
-    if (!scanId || scanData?.status === "queued" || scanData?.status === "running") return;
+    if (!scanId || !scanToken || scanData?.status === "queued" || scanData?.status === "running")
+      return;
     setIsExporting(true);
     try {
-      const exported = await scanApi.exportReport(scanId);
+      const exported = await scanApi.exportReport(scanId, scanToken);
       const blob = new Blob([JSON.stringify(exported, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -252,6 +260,7 @@ function Scan() {
     setStage("form");
     setScanData(undefined);
     setScanId(undefined);
+    setScanToken(undefined);
     setFindings([]);
     setVerifyInfo(undefined);
     setError(undefined);
@@ -356,7 +365,10 @@ function Scan() {
                   </div>
 
                   {error && (
-                    <p role="alert" className="rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+                    <p
+                      role="alert"
+                      className="rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+                    >
                       {error}
                     </p>
                   )}
@@ -447,7 +459,8 @@ function Scan() {
                   />
                 </div>
                 <ul className="mt-8 grid gap-2">
-                  {(scanData?.steps ??
+                  {(
+                    scanData?.steps ??
                     SCAN_STEPS.map((label, idx) => ({
                       id: `step-${idx}`,
                       label,
@@ -588,7 +601,8 @@ function Scan() {
                     <LayoutDashboard className="h-4 w-4" /> Security report
                   </span>
                   <span className="inline-flex items-center gap-3 whitespace-nowrap px-3 py-3 text-sm text-primary/65">
-                    <ListFilter className="h-4 w-4" /> All findings <b className="ml-auto">{findings.length}</b>
+                    <ListFilter className="h-4 w-4" /> All findings{" "}
+                    <b className="ml-auto">{findings.length}</b>
                   </span>
                   <span className="inline-flex items-center gap-3 whitespace-nowrap px-3 py-3 text-sm text-primary/65">
                     <ShieldCheck className="h-4 w-4" /> Scan coverage
@@ -603,8 +617,8 @@ function Scan() {
                     {scopeList.length || 0} paths excluded
                     <br />
                     {scanData?.checks_completed ?? 0} completed &middot;{" "}
-                    {scanData?.checks_failed ?? 0} failed &middot;{" "}
-                    {scanData?.checks_skipped ?? 0} skipped
+                    {scanData?.checks_failed ?? 0} failed &middot; {scanData?.checks_skipped ?? 0}{" "}
+                    skipped
                   </p>
                 </div>
               </aside>
@@ -632,9 +646,7 @@ function Scan() {
                     type="button"
                     onClick={handleExport}
                     disabled={
-                      isExporting ||
-                      scanData?.status === "queued" ||
-                      scanData?.status === "running"
+                      isExporting || scanData?.status === "queued" || scanData?.status === "running"
                     }
                     className="inline-flex items-center gap-2 rounded-xl border border-primary/15 px-4 py-2.5 text-sm font-medium text-primary hover:bg-mint/60 disabled:cursor-not-allowed disabled:opacity-50"
                   >
@@ -699,9 +711,7 @@ function Scan() {
                   <div className="mt-5 rounded-2xl border border-primary/10 bg-white/60 p-6 text-primary">
                     {scanData?.status === "incomplete" ? (
                       <>
-                        <p className="text-sm font-medium">
-                          The scan did not complete all checks.
-                        </p>
+                        <p className="text-sm font-medium">The scan did not complete all checks.</p>
                         <p className="mt-2 text-xs text-muted-foreground">
                           Partial results cannot confirm that the website is secure. Review failed
                           checks and re-run the scan.

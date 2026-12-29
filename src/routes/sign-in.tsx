@@ -33,10 +33,7 @@ function SignIn() {
   return (
     <div className="flex min-h-screen flex-col bg-mint text-card-foreground">
       <header className="px-6 py-6">
-        <Link
-          to="/"
-          className="font-display text-xl font-semibold tracking-tight text-primary"
-        >
+        <Link to="/" className="font-display text-xl font-semibold tracking-tight text-primary">
           Firstpass<span className="text-accent-foreground/40">.</span>
         </Link>
       </header>
