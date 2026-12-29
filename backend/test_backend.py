@@ -27,9 +27,192 @@ class TestFirstPassBackend(unittest.TestCase):
         self.assertEqual(resp.headers.get("x-frame-options"), "DENY")
 
     def test_ssrf_blocks_localhost_and_private_ips(self):
-        for bad in ("localhost", "127.0.0.1", "169.254.169.254", "10.0.0.1", "internal.local", "file:///etc/passwd"):
+        for bad in (
+            "localhost",
+            "127.0.0.1",
+            "0.0.0.0",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fd00::1",
+            "169.254.169.254",
+            "10.0.0.1",
+            "internal.local",
+            "metadata.google.internal",
+            "file:///etc/passwd",
+            "ftp://example.com",
+            "gopher://example.com",
+        ):
             resp = self.client.post("/verify/start", json={"domain": bad})
             self.assertEqual(resp.status_code, 400, f"Expected 400 for {bad}")
+
+    def test_public_domain_allowed_for_verify_start(self):
+        fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 0))]
+        with patch("backend.socket.getaddrinfo", return_value=fake_addrinfo):
+            resp = self.client.post("/verify/start", json={"domain": "https://example.com"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["domain"], "example.com")
+
+    def test_ssrf_blocks_dns_rebinding_during_verify_check(self):
+        public_info = [(2, 1, 6, "", ("93.184.216.34", 0))]
+        private_info = [(2, 1, 6, "", ("127.0.0.1", 0))]
+        backend.VERIFY_TOKENS["rebind.example.com"] = "pentest-verify=tok"
+        # First call (at endpoint entry) returns public IP; second call (right before HTTP) returns private IP
+        with patch("backend.socket.getaddrinfo", side_effect=[public_info, private_info]), \
+             patch("dns.resolver.Resolver.resolve", side_effect=backend.dns.resolver.NoAnswer()):
+            resp = self.client.post("/verify/check", json={"domain": "rebind.example.com"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("restricted", resp.json()["detail"].lower())
+
+    def test_verify_check_does_not_follow_redirects_or_leak_timeout(self):
+        public_info = [(2, 1, 6, "", ("93.184.216.34", 0))]
+        backend.VERIFY_TOKENS["redir.example.com"] = "pentest-verify=tok"
+
+        class GoodPeerStream:
+            def get_extra_info(self, name):
+                return ("93.184.216.34", 443) if name == "peername" else None
+
+        class FakeStreamResp:
+            status_code = 302
+            extensions = {"network_stream": GoodPeerStream()}
+
+            async def aiter_bytes(self):
+                if False:
+                    yield b""
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                assert kwargs.get("follow_redirects") is False
+                assert kwargs.get("timeout") == 10
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url):
+                return FakeStreamResp()
+
+        with patch("backend.socket.getaddrinfo", return_value=public_info), \
+             patch("dns.resolver.Resolver.resolve", side_effect=backend.dns.resolver.NoAnswer()), \
+             patch("backend.httpx.AsyncClient", FakeClient):
+            resp = self.client.post("/verify/check", json={"domain": "redir.example.com"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.json()["verified"])
+
+    def test_verify_check_blocks_unapproved_peer_ip_and_oversized_stream(self):
+        public_info = [(2, 1, 6, "", ("93.184.216.34", 0))]
+        backend.VERIFY_TOKENS["peer.example.com"] = "pentest-verify=tok"
+
+        class BadPeerStream:
+            def get_extra_info(self, name):
+                return ("127.0.0.1", 443) if name == "peername" else None
+
+        class BadPeerResp:
+            status_code = 200
+            extensions = {"network_stream": BadPeerStream()}
+
+            async def aiter_bytes(self):
+                yield b"pentest-verify=tok"
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class BadPeerClient:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url):
+                return BadPeerResp()
+
+        with patch("backend.socket.getaddrinfo", return_value=public_info), \
+             patch("dns.resolver.Resolver.resolve", side_effect=backend.dns.resolver.NoAnswer()), \
+             patch("backend.httpx.AsyncClient", BadPeerClient):
+            resp = self.client.post("/verify/check", json={"domain": "peer.example.com"})
+        self.assertEqual(resp.status_code, 400)
+
+        class GoodPeerStream:
+            def get_extra_info(self, name):
+                return ("93.184.216.34", 443) if name == "peername" else None
+
+        class OversizedResp:
+            status_code = 200
+            extensions = {"network_stream": GoodPeerStream()}
+
+            async def aiter_bytes(self):
+                yield b"A" * 5000
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class OversizedClient:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url):
+                return OversizedResp()
+
+        with patch("backend.socket.getaddrinfo", return_value=public_info), \
+             patch("dns.resolver.Resolver.resolve", side_effect=backend.dns.resolver.NoAnswer()), \
+             patch("backend.httpx.AsyncClient", OversizedClient):
+            resp = self.client.post("/verify/check", json={"domain": "peer.example.com"})
+        self.assertEqual(resp.status_code, 400)
+
+        class MissingPeerResp:
+            status_code = 200
+            extensions = {}
+
+            async def aiter_bytes(self):
+                yield b"pentest-verify=tok"
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        class MissingPeerClient:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def stream(self, method, url):
+                return MissingPeerResp()
+
+        with patch("backend.socket.getaddrinfo", return_value=public_info), \
+             patch("dns.resolver.Resolver.resolve", side_effect=backend.dns.resolver.NoAnswer()), \
+             patch("backend.httpx.AsyncClient", MissingPeerClient):
+            resp = self.client.post("/verify/check", json={"domain": "peer.example.com"})
+        self.assertEqual(resp.status_code, 400)
 
     def test_ssrf_blocks_dns_resolving_to_private_ip(self):
         fake_addrinfo = [(2, 1, 6, "", ("127.0.0.1", 0))]
@@ -37,6 +220,147 @@ class TestFirstPassBackend(unittest.TestCase):
             resp = self.client.post("/verify/start", json={"domain": "rebind.example.com"})
             self.assertEqual(resp.status_code, 400)
             self.assertIn("restricted", resp.json()["detail"].lower())
+
+    def test_scan_fails_closed_when_egress_proxy_required_but_missing(self):
+        fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 0))]
+        with patch.dict(
+            backend.os.environ,
+            {"REQUIRE_EGRESS_PROXY": "true", "EGRESS_PROXY_URL": ""},
+            clear=False,
+        ), patch("backend.socket.getaddrinfo", return_value=fake_addrinfo):
+            resp = self.client.post("/scan", json={"domain": "example.com"})
+        self.assertEqual(resp.status_code, 503)
+        self.assertIn("egress", resp.json()["detail"].lower())
+
+    def test_scan_fails_closed_when_egress_proxy_unreachable(self):
+        with patch.dict(
+            backend.os.environ,
+            {"REQUIRE_EGRESS_PROXY": "true", "EGRESS_PROXY_URL": "http://egress-proxy:3128"},
+            clear=False,
+        ), patch("backend.socket.create_connection", side_effect=OSError("connection refused")):
+            resp = self.client.post("/scan", json={"domain": "example.com"})
+        self.assertEqual(resp.status_code, 503)
+        self.assertIn("unreachable", resp.json()["detail"].lower())
+
+    def test_recon_disables_redirects_raw_tcp_and_non_proxy_subprocesses(self):
+        with patch.object(backend.P, "active_auth_headers", return_value={}):
+            c = backend.P.client()
+            self.assertFalse(c.follow_redirects)
+
+        with patch.dict(backend.os.environ, {"REQUIRE_EGRESS_PROXY": "true"}, clear=False):
+            with self.assertRaises(RuntimeError):
+                backend.P.tls_cert("example.com")
+            for blocked_cmd in (
+                ["nmap", "example.com"],
+                ["curl", "https://example.com"],
+                ["unknown-tool", "example.com"],
+                ["/usr/bin/nmap", "example.com"],
+            ):
+                res = asyncio.run(backend.P.run_cmd(blocked_cmd))
+                self.assertFalse(res["ok"])
+                self.assertTrue(res.get("disabled_by_policy"))
+
+            with patch.object(backend.P, "_ALLOWED_PROXY_SUBPROCESSES", frozenset({"approved-tool"})), \
+                 patch.object(backend.P, "tool_available", return_value=False):
+                allowed_res = asyncio.run(backend.P.run_cmd(["approved-tool", "example.com"]))
+                self.assertFalse(allowed_res.get("disabled_by_policy", False))
+                self.assertIn("not installed", allowed_res["error"])
+
+        with patch.dict(backend.os.environ, {"REQUIRE_EGRESS_PROXY": "false"}, clear=False), \
+             patch.object(backend.P, "tool_available", return_value=False):
+            off_res = asyncio.run(backend.P.run_cmd(["nmap", "example.com"]))
+            self.assertFalse(off_res.get("disabled_by_policy", False))
+            self.assertIn("not installed", off_res["error"])
+
+    def test_client_fails_closed_without_proxy_url_and_dns_records_reports_errors(self):
+        with patch.dict(
+            backend.os.environ,
+            {"REQUIRE_EGRESS_PROXY": "true", "EGRESS_PROXY_URL": ""},
+            clear=False,
+        ), patch.object(backend.P, "active_auth_headers", return_value={}):
+            with self.assertRaises(RuntimeError):
+                backend.P.client()
+
+        with patch.dict(
+            backend.os.environ,
+            {"REQUIRE_EGRESS_PROXY": "true", "DNS_RESOLVER_HOST": "172.24.0.53"},
+            clear=False,
+        ), patch.object(backend.P, "guard", return_value=None), \
+             patch.object(backend.P, "_program", return_value="test-prog"), \
+             patch.object(backend.P, "record_scan"), \
+             patch("dns.resolver.Resolver.resolve", side_effect=backend.dns.resolver.LifetimeTimeout()):
+            res = backend.P.dns_records("example.com")
+        self.assertIn("errors", res)
+        self.assertEqual(res["errors"]["A"], "DNS resolver error")
+        self.assertEqual(res["error"], "DNS resolver unavailable")
+
+    def test_verify_check_fails_closed_on_missing_or_malformed_proxy_url(self):
+        backend.VERIFY_TOKENS["proxytest.example.com"] = "pentest-verify=tok"
+        for bad_proxy in (
+            "",
+            "ftp://egress-proxy:3128",
+            "not-a-url",
+            "http://egress-proxy",
+            "http://user:pass@egress-proxy:3128",
+            "http://egress-proxy:3128?x=1",
+            "http://egress-proxy:3128#frag",
+            "http://egress-proxy:3128\n",
+        ):
+            with patch.dict(
+                backend.os.environ,
+                {"REQUIRE_EGRESS_PROXY": "true", "EGRESS_PROXY_URL": bad_proxy},
+                clear=False,
+            ), patch.object(backend, "_resolve_public_ips", return_value={"93.184.216.34"}), \
+                 patch("dns.resolver.Resolver.resolve", side_effect=backend.dns.resolver.NoAnswer()):
+                resp = self.client.post("/verify/check", json={"domain": "proxytest.example.com"})
+            self.assertEqual(resp.status_code, 503, f"Expected 503 for {bad_proxy!r}")
+
+        with patch.dict(
+            backend.os.environ,
+            {"REQUIRE_EGRESS_PROXY": "true", "EGRESS_PROXY_URL": "http://egress-proxy:3128"},
+            clear=False,
+        ), patch.object(backend, "_resolve_public_ips", return_value={"93.184.216.34"}), \
+             patch("dns.resolver.Resolver.resolve", side_effect=backend.dns.resolver.NoAnswer()), \
+             patch("backend.socket.getaddrinfo", side_effect=OSError("network down")):
+            resp = self.client.post("/verify/check", json={"domain": "proxytest.example.com"})
+        self.assertEqual(resp.status_code, 503)
+
+    def test_dns_nonameservers_returns_503_and_partial_dns_records_preserved(self):
+        with patch.dict(
+            backend.os.environ,
+            {"REQUIRE_EGRESS_PROXY": "true", "DNS_RESOLVER_HOST": "172.24.0.53"},
+            clear=False,
+        ), patch("dns.resolver.Resolver.resolve", side_effect=backend.dns.resolver.NoNameservers()):
+            resp = self.client.post("/verify/start", json={"domain": "example.com"})
+        self.assertEqual(resp.status_code, 503)
+
+        class FakeAnswer:
+            def __init__(self, val):
+                self._val = val
+
+            def to_text(self):
+                return self._val
+
+        def partial_resolve(target, rtype):
+            if rtype == "A":
+                return [FakeAnswer("93.184.216.34")]
+            if rtype == "AAAA":
+                raise backend.dns.resolver.LifetimeTimeout()
+            raise backend.dns.resolver.NoAnswer()
+
+        with patch.dict(
+            backend.os.environ,
+            {"REQUIRE_EGRESS_PROXY": "true", "DNS_RESOLVER_HOST": "172.24.0.53"},
+            clear=False,
+        ), patch.object(backend.P, "guard", return_value=None), \
+             patch.object(backend.P, "_program", return_value="test-prog"), \
+             patch.object(backend.P, "record_scan"), \
+             patch("dns.resolver.Resolver.resolve", side_effect=partial_resolve):
+            res = backend.P.dns_records("example.com")
+        self.assertEqual(res["records"]["A"], ["93.184.216.34"])
+        self.assertEqual(res["records"]["AAAA"], [])
+        self.assertIn("AAAA", res["errors"])
+        self.assertNotIn("error", res)
 
     def test_scan_requires_domain_verification(self):
         fake_addrinfo = [(2, 1, 6, "", ("93.184.216.34", 0))]

@@ -1,18 +1,60 @@
 services:
+  dns-resolver:
+    image: mvance/unbound:1.22.0
+    volumes:
+      - ./unbound/unbound.conf:/opt/unbound/etc/unbound/unbound.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "drill @127.0.0.1 localhost || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    networks:
+      backend-proxy:
+        ipv4_address: 172.24.0.53
+      firstpass-egress: {}
+    restart: unless-stopped
+
+  egress-proxy:
+    image: ubuntu/squid:5.2-22.04_beta
+    volumes:
+      - ./squid/squid.conf:/etc/squid/squid.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "squid -k check || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - backend-proxy
+      - firstpass-egress
+    restart: unless-stopped
+
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    ports:
-      - "8000:8000"
     environment:
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000,http://localhost:5173}
       - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-30}
       - MAX_QUEUED_SCANS=${MAX_QUEUED_SCANS:-10}
       - SCAN_TIMEOUT_SECONDS=${SCAN_TIMEOUT_SECONDS:-300}
+      - REQUIRE_EGRESS_PROXY=true
+      - DNS_RESOLVER_HOST=172.24.0.53
+      - EGRESS_PROXY_URL=${EGRESS_PROXY_URL:-http://egress-proxy:3128}
+      - HTTP_PROXY=${EGRESS_PROXY_URL:-http://egress-proxy:3128}
+      - HTTPS_PROXY=${EGRESS_PROXY_URL:-http://egress-proxy:3128}
+      - NO_PROXY=127.0.0.1,localhost
+      - no_proxy=127.0.0.1,localhost
+    depends_on:
+      dns-resolver:
+        condition: service_healthy
+      egress-proxy:
+        condition: service_healthy
     networks:
-      - firstpass-net
+      - backend-proxy
+      - frontend-backend
     restart: unless-stopped
 
   frontend:
@@ -20,14 +62,29 @@ services:
       context: .
       dockerfile: Dockerfile.frontend
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       backend:
         condition: service_healthy
     networks:
-      - firstpass-net
+      - frontend-backend
+      - firstpass-frontend-pub
     restart: unless-stopped
 
 networks:
-  firstpass-net:
+  backend-proxy:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.24.0.0/16
+  frontend-backend:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.25.0.0/16
+  firstpass-egress:
+    driver: bridge
+  firstpass-frontend-pub:
     driver: bridge

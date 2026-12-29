@@ -40,6 +40,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 import pentest_recon as P  # your single-file server; we call its functions directly
+from proxy_config import use_egress_proxy as _use_egress_proxy
+from proxy_config import validated_proxy_url as _raw_validated_proxy_url
 
 app = FastAPI(title="FirstPass Security Scanner API")
 
@@ -106,6 +108,9 @@ def _is_blocked_ip(ip_str: str) -> bool:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
+    # Unwrap IPv4-mapped IPv6 addresses (e.g., ::ffff:127.0.0.1)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     return (
         ip.is_private
         or ip.is_loopback
@@ -116,28 +121,58 @@ def _is_blocked_ip(ip_str: str) -> bool:
     )
 
 
-def _validate_public_domain(domain: str) -> str:
-    if not domain or len(domain) > 253:
+def _get_dns_resolver() -> dns.resolver.Resolver:
+    resolver = dns.resolver.Resolver(configure=not _use_egress_proxy())
+    resolver.timeout = 2.0
+    resolver.lifetime = 4.0
+    if _use_egress_proxy():
+        dns_host = os.getenv("DNS_RESOLVER_HOST", "172.24.0.53").strip()
+        resolver.nameservers = [dns_host]
+    return resolver
+
+
+def _resolve_public_ips(domain: str) -> set[str]:
+    if not domain or len(domain) > 253 or any(c.isspace() for c in domain):
         raise HTTPException(400, "Invalid domain.")
-    if domain in ("localhost", "ip6-localhost") or domain.endswith((".local", ".internal", ".localhost")):
+    if (
+        domain in ("localhost", "ip6-localhost", "metadata.google.internal")
+        or domain.endswith((".local", ".internal", ".localhost"))
+    ):
         raise HTTPException(400, "Local and internal hostnames are not permitted.")
-    # Block literal IP addresses
+    # Block literal IP addresses (including hex/octal/int forms if parsed)
     try:
         ipaddress.ip_address(domain)
         raise HTTPException(400, "IP addresses are not permitted; provide a public domain name.")
     except ValueError:
         pass
-    # Resolve DNS and block any private/loopback/link-local/metadata IPs (SSRF protection)
-    try:
-        infos = socket.getaddrinfo(domain, None)
-    except socket.gaierror:
-        raise HTTPException(400, "Domain could not be resolved.")
-    resolved_ips = {info[4][0] for info in infos if info[4]}
+    resolved_ips: set[str] = set()
+    if _use_egress_proxy():
+        resolver = _get_dns_resolver()
+        for rtype in ("A", "AAAA"):
+            try:
+                answers = resolver.resolve(domain, rtype)
+                for r in answers:
+                    resolved_ips.add(r.to_text().strip())
+            except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+                continue
+            except (dns.resolver.LifetimeTimeout, dns.resolver.NoNameservers, dns.exception.Timeout) as exc:
+                raise HTTPException(503, "DNS resolver unavailable.") from exc
+    else:
+        try:
+            infos = socket.getaddrinfo(domain, None)
+        except socket.gaierror:
+            raise HTTPException(400, "Domain could not be resolved.")
+        resolved_ips = {info[4][0] for info in infos if info[4]}
     if not resolved_ips:
         raise HTTPException(400, "Domain did not resolve to any IP address.")
     for ip_str in resolved_ips:
         if _is_blocked_ip(ip_str):
             raise HTTPException(400, "Target resolves to a restricted or private network address.")
+    return resolved_ips
+
+
+def _validate_public_domain(domain: str) -> str:
+    _resolve_public_ips(domain)
     return domain
 
 
@@ -146,6 +181,27 @@ _RATE_LIMIT_MAX = int(os.getenv("RATE_LIMIT_PER_MINUTE", "30"))
 _RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
 MAX_QUEUED_SCANS = int(os.getenv("MAX_QUEUED_SCANS", "10"))
 SCAN_TIMEOUT_SECONDS = int(os.getenv("SCAN_TIMEOUT_SECONDS", "300"))
+
+
+def _validated_proxy_url() -> str:
+    try:
+        return _raw_validated_proxy_url()
+    except ValueError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+def _check_egress_ready():
+    if not _use_egress_proxy():
+        return
+    proxy_url = _validated_proxy_url()
+    parsed = urlparse(proxy_url)
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        with socket.create_connection((host, port), timeout=2):
+            pass
+    except OSError:
+        raise HTTPException(503, "Egress enforcement proxy is unreachable.")
 
 
 def _enforce_rate_limit(request: Request):
@@ -307,21 +363,73 @@ async def verify_check(body: DomainIn, request: Request):
         raise HTTPException(400, "Call /verify/start first.")
     # method 1: DNS TXT
     try:
-        for r in dns.resolver.resolve(f"_pentest-verify.{d}", "TXT"):
+        resolver = _get_dns_resolver()
+        for r in resolver.resolve(f"_pentest-verify.{d}", "TXT"):
             if token in r.to_text().strip('"'):
                 VERIFIED.add(d)
                 return {"domain": d, "verified": True, "method": "dns_txt"}
-    except Exception:
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
         pass
-    # method 2: well-known file (do not follow redirects to prevent auth bypass)
+    except (dns.resolver.LifetimeTimeout, dns.resolver.NoNameservers, dns.exception.Timeout) as exc:
+        raise HTTPException(503, "DNS resolver unavailable.") from exc
+    # method 2: well-known file (re-validate DNS, verify connected peer IP, stream <= 4096 bytes, no redirects)
     try:
-        async with httpx.AsyncClient(timeout=10, follow_redirects=False) as c:
-            resp = await c.get(f"https://{d}/.well-known/pentest-verify.txt")
-        if resp.status_code == 200 and token in resp.text:
-            VERIFIED.add(d)
-            return {"domain": d, "verified": True, "method": "file"}
-    except Exception:
-        pass
+        allowed_ips = _resolve_public_ips(d)
+        use_proxy = _use_egress_proxy()
+        proxy_url = _validated_proxy_url() if use_proxy else None
+        expected_proxy_ips: set[str] = set()
+        if use_proxy and proxy_url:
+            proxy_host = urlparse(proxy_url).hostname
+            if proxy_host:
+                try:
+                    expected_proxy_ips = {
+                        info[4][0] for info in socket.getaddrinfo(proxy_host, None) if info[4]
+                    }
+                except OSError as exc:
+                    raise HTTPException(
+                        503, "Egress enforcement proxy hostname could not be resolved."
+                    ) from exc
+        client_kwargs: dict = {
+            "timeout": 10,
+            "follow_redirects": False,
+            "limits": httpx.Limits(max_keepalive_connections=0),
+        }
+        if use_proxy:
+            client_kwargs["proxy"] = proxy_url
+            client_kwargs["trust_env"] = False
+        async with httpx.AsyncClient(**client_kwargs) as c:
+            async with c.stream("GET", f"https://{d}/.well-known/pentest-verify.txt") as resp:
+                stream = resp.extensions.get("network_stream")
+                peer = (
+                    stream.get_extra_info("peername")
+                    if stream is not None and hasattr(stream, "get_extra_info")
+                    else None
+                )
+                if not isinstance(peer, tuple) or not peer:
+                    raise HTTPException(400, "Unable to verify connection peer IP.")
+                peer_ip = str(peer[0])
+                if use_proxy:
+                    if not expected_proxy_ips or peer_ip not in expected_proxy_ips:
+                        raise HTTPException(400, "Connection did not route through approved egress proxy.")
+                else:
+                    if _is_blocked_ip(peer_ip) or peer_ip not in allowed_ips:
+                        raise HTTPException(400, "Connection peer IP is not an approved public address.")
+                if resp.status_code == 200:
+                    chunks = []
+                    total = 0
+                    async for chunk in resp.aiter_bytes():
+                        total += len(chunk)
+                        if total > 4096:
+                            raise HTTPException(400, "Verification file exceeds maximum allowed size.")
+                        chunks.append(chunk)
+                    body_text = b"".join(chunks).decode("utf-8", errors="ignore")
+                    if token in body_text:
+                        VERIFIED.add(d)
+                        return {"domain": d, "verified": True, "method": "file"}
+    except HTTPException:
+        raise
+    except httpx.HTTPError:
+        raise HTTPException(502, "Verification target could not be reached.")
     return {"domain": d, "verified": False,
             "note": "Not found yet — DNS can take a few minutes to propagate. "
                     "Confirm the record/file matches exactly, then retry."}
@@ -467,6 +575,7 @@ async def _run_scan(scan_id: str, domain: str, out_of_scope: list[str],
 @app.post("/scan")
 async def scan(body: ScanIn, request: Request):
     _enforce_rate_limit(request)
+    _check_egress_ready()
     d = _validate_public_domain(_domain(body.domain))
     active_count = sum(1 for s in SCANS.values() if s["status"] in ("queued", "running"))
     if active_count >= MAX_QUEUED_SCANS:
