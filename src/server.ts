@@ -44,9 +44,40 @@ function isH3SwallowedErrorBody(body: string): boolean {
   }
 }
 
+async function proxyBackendApi(request: Request): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (!url.pathname.startsWith("/verify") && !url.pathname.startsWith("/scan")) {
+    return null;
+  }
+  const backendBase = (process.env.BACKEND_INTERNAL_URL || "http://backend:8000").replace(
+    /\/+$/,
+    "",
+  );
+  const targetUrl = `${backendBase}${url.pathname}${url.search}`;
+  const headers = new Headers(request.headers);
+  headers.delete("host");
+  const init: RequestInit = {
+    method: request.method,
+    headers,
+  };
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    init.body = await request.arrayBuffer();
+  }
+  try {
+    return await fetch(targetUrl, init);
+  } catch {
+    return new Response(JSON.stringify({ detail: "Backend service unavailable." }), {
+      status: 502,
+      headers: { "content-type": "application/json" },
+    });
+  }
+}
+
 export default {
   async fetch(request: Request, env: unknown, ctx: unknown) {
     try {
+      const apiResponse = await proxyBackendApi(request);
+      if (apiResponse) return apiResponse;
       const handler = await getServerEntry();
       const response = await handler.fetch(request, env, ctx);
       return await normalizeCatastrophicSsrResponse(response);

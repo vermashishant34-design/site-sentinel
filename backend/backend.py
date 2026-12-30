@@ -127,7 +127,14 @@ def _get_dns_resolver() -> dns.resolver.Resolver:
     resolver.lifetime = 4.0
     if _use_egress_proxy():
         dns_host = os.getenv("DNS_RESOLVER_HOST", "172.24.0.53").strip()
-        resolver.nameservers = [dns_host]
+        try:
+            ipaddress.ip_address(dns_host)
+            resolver.nameservers = [dns_host]
+        except ValueError:
+            try:
+                resolver.nameservers = [socket.gethostbyname(dns_host)]
+            except OSError as exc:
+                raise HTTPException(503, "DNS resolver hostname could not be resolved.") from exc
     return resolver
 
 

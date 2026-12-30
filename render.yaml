@@ -1,0 +1,49 @@
+services:
+  - type: web
+    name: firstpass-frontend
+    runtime: docker
+    dockerfilePath: ./Dockerfile.frontend
+    dockerContext: .
+    region: singapore
+    plan: starter
+    healthCheckPath: /
+    envVars:
+      - key: PORT
+        value: "3000"
+      - key: BACKEND_INTERNAL_URL
+        value: http://firstpass-backend:8000
+
+  - type: pserv
+    name: firstpass-backend
+    runtime: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    region: singapore
+    plan: starter
+    envVars:
+      - key: REQUIRE_EGRESS_PROXY
+        value: "true"
+      - key: EGRESS_PROXY_URL
+        value: http://firstpass-egress-proxy:3128
+      - key: DNS_RESOLVER_HOST
+        value: firstpass-dns-resolver
+      - key: CORS_ORIGINS
+        value: https://firstpass-frontend.onrender.com
+      - key: ANTHROPIC_API_KEY
+        sync: false
+
+  - type: pserv
+    name: firstpass-egress-proxy
+    runtime: docker
+    dockerfilePath: ./squid/Dockerfile
+    dockerContext: .
+    region: singapore
+    plan: starter
+
+  - type: pserv
+    name: firstpass-dns-resolver
+    runtime: docker
+    dockerfilePath: ./unbound/Dockerfile
+    dockerContext: .
+    region: singapore
+    plan: starter
