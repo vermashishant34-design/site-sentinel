@@ -7,166 +7,129 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688?style=flat-square&logo=fastapi)
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?style=flat-square&logo=python)
 
-FirstPass is a website security scanning platform designed to help developers, freelancers, solo founders, and small teams identify common website security issues and understand how to fix them without needing advanced cybersecurity knowledge.
+FirstPass is a website vulnerability assessment platform designed to help developers, freelancers, solo founders, and small teams identify common website security issues and understand how to fix them without needing dedicated security expertise.
 
 ---
 
 ## Overview
 
-Modern web applications are often shipped quickly by small teams or solo builders who do not have dedicated security engineers. FirstPass provides a guided workflow to verify domain control, run automated reconnaissance and vulnerability checks against public-facing targets, and review prioritized, plain-English findings with actionable remediation guidance.
-
-## Why FirstPass?
-
-- **Security tools are often noisy**: Raw scanner output is difficult to interpret without security expertise.
-- **Unauthorized scanning is risky**: Running active checks without verifying domain control creates legal and operational liability.
-- **Visibility gaps**: Teams need a clear view of what checks ran, what failed or was skipped, and what routes were actually tested before trusting a report.
+Modern web applications are often shipped quickly by small teams without dedicated security engineers. FirstPass provides a guided workflow to verify domain ownership, run automated reconnaissance and security checks against authorized targets, and review prioritized, plain-English findings with actionable remediation guidance.
 
 ## Key Features
 
 - **Mandatory Domain Ownership Verification**: Requires proving control of a target domain via a DNS TXT record (`_pentest-verify.<domain>`) or a well-known HTTP file (`/.well-known/pentest-verify.txt`) before `POST /scan` will execute.
+- **Per-Scan Token Authorization**: `POST /scan` issues a random `scan_token` (stored as a SHA-256 hash); `GET /scan/{scan_id}` and `GET /scan/{scan_id}/export` require a valid `X-Scan-Token` or `Authorization: Bearer` header.
 - **Out-of-Scope Path Exclusion**: Allows users to specify paths or route patterns (one per line) to exclude from scanning.
 - **Live Step-by-Step Scan Progress**: Tracks real backend execution across five stages (`Resolving domain`, `Crawling public routes`, `Testing for exposed secrets`, `Checking access control`, and `Compiling report`) with live logs and route discovery counts.
-- **Multi-Phase Security Checks**: Orchestrates subdomain enumeration, live host probing, port scanning, content discovery, JavaScript secret/endpoint analysis, technology fingerprinting, HTTP security header checks, Nuclei template scanning, and optional active XSS/injection candidate checks.
 - **Transparent Security Posture & Coverage**: Calculates posture deterministically from actual scan results (`Critical issues found`, `High-risk issues found`, `Issues requiring attention`, `No issues detected in completed checks`, `Scan incomplete`, or `Scan failed`) alongside exact completed, failed, and skipped check counts.
-- **Plain-English Findings & JSON Export**: Presents each finding with severity, affected URL, explanation, remediation steps, and collected evidence, with a downloadable JSON report via `GET /scan/{scan_id}/export`.
+- **JSON Report Export**: Downloads structured scan results (target, timestamp, status, posture, check counts, discovered routes, severity counts, and findings) via `GET /scan/{scan_id}/export`.
 
-## How It Works
+## Reconnaissance & Security Checks
 
-1. **Domain Verification**: The user enters a target domain. If the domain is not yet verified, FirstPass issues a verification token via `POST /verify/start` and checks for the DNS TXT record or well-known file via `POST /verify/check` (without following external redirects).
-2. **Security Scan Initiation**: Once verified, `POST /scan` queues the scan and returns a `scan_id`.
-3. **Scanning and Analysis**: The FastAPI backend runs `run_full_recon` in `backend/pentest_recon.py`, emitting real-time step statuses, logs, and discovered route counts.
-4. **Finding Identification**: The backend extracts structured findings from confirmed XSS candidates, Nuclei results, exposed JS/deep secrets, and missing HTTP security headers, optionally enriching them with `backend/explainer.py` when `ANTHROPIC_API_KEY` is configured.
-5. **Report Generation**: `generate_report` compiles the markdown writeup and structured summary, and the frontend polls `GET /scan/{scan_id}` until completion.
-6. **Recommended Remediation**: The report view displays the calculated security posture, severity breakdown, check coverage, and prioritized finding cards, with JSON export available after scan completion.
+`backend/pentest_recon.py` registers **41** `@mcp.tool()` functions. In the web application (`backend/backend.py`), `run_full_recon` orchestrates the active scan pipeline:
 
-## Technology Stack
+| Category | Count | Implementation Status | Examples |
+|---|---:|---|---|
+| **In-process Python HTTP/DNS checks** | 12 | Implemented & functional | `dns_records`, `security_headers`, `js_analysis`, `param_discovery`, `injection_scan`, `xss_scan`, `idor_helper`, `verify_auth`, `graphql_scan`, `oob_scan`, `tech_fingerprint`, `probe_live_hosts` |
+| **Orchestration, scope, auth & history helpers** | 15 | Implemented & functional | `run_full_recon`, `generate_report`, `set_scope`, `get_scope`, `configure_limits`, `set_auth`, `auth_status`, `clear_auth_session`, `analyze_attack_surface`, `next_step`, `list_hypotheses`, `update_hypothesis`, `diff_last_run`, `scan_history`, `get_scan_record` |
+| **External CLI wrappers** | 12 | Conditionally available / **disabled when `REQUIRE_EGRESS_PROXY=true`** | `subdomain_enum`, `port_scan`, `content_discovery`, `vhost_discovery`, `nuclei_scan`, `cms_scan`, `dast_scan`, `custom_template_scan`, `wayback_urls`, `whois_lookup`, `verify_xss`, `verify_endpoint` |
+| **Raw TCP / TLS socket checks** | 2 | **Disabled when `REQUIRE_EGRESS_PROXY=true`** | `tls_check` (uses `tls_cert` raw `socket.create_connection`), `tool_status` |
 
-| Layer                   | Technologies                                                                                                                            |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| **Frontend**            | React 19, TypeScript, TanStack Start, TanStack Router, TanStack Query, Tailwind CSS v4, Lucide React, GSAP                              |
-| **Backend**             | Python 3.13, FastAPI, Uvicorn, Pydantic, HTTPX, dnspython, python-dotenv                                                                |
-| **Security & Scanning** | `pentest_recon.py` (custom recon & active check orchestrator), BeautifulSoup4, Playwright, Anthropic SDK (optional finding explanation) |
-| **Storage**             | In-memory Python dictionaries (`VERIFY_TOKENS`, `VERIFIED`, `SCANS`) in `backend/backend.py`                                            |
-| **Development Tools**   | Vite, ESLint, Prettier, `unittest` + FastAPI `TestClient`                                                                               |
+> **Note**: When `REQUIRE_EGRESS_PROXY=true` (the default in Docker Compose and Render), `run_cmd()` enforces a strict default-deny allowlist (`_ALLOWED_PROXY_SUBPROCESSES`) and `tls_cert()` raises `RuntimeError` so raw sockets and non-proxy-aware CLI tools cannot bypass Squid.
 
-## Project Architecture
+## Security Protections Implemented
+
+- **SSRF Protection**: `_resolve_public_ips()` blocks literal IP addresses, `localhost`, `metadata.google.internal`, `.local`/`.internal`/`.localhost` hostnames, non-HTTP(S) schemes, and resolves `A`/`AAAA` records via Unbound (`DNS_RESOLVER_HOST`), rejecting private, loopback, link-local (`169.254.0.0/16`), multicast, reserved, and IPv4-mapped IPv6 (`::ffff:127.0.0.1`) addresses.
+- **Egress Proxy & DNS Isolation (Docker Compose)**:
+  - `backend` is attached only to internal Docker networks (`backend-proxy` and `frontend-backend`, both `internal: true`) with no published host port.
+  - `egress-proxy` (`ubuntu/squid:5.2-22.04_beta`) filters outbound HTTP/HTTPS on ports `80`/`443` and denies RFC1918, loopback, link-local/metadata, and reserved ranges via `squid/squid.conf`.
+  - `dns-resolver` (`mvance/unbound:1.22.0`) at `172.24.0.53` handles DNS queries for `backend` and `egress-proxy`, stripping private address responses.
+- **Redirect & Response Controls**: All `httpx.AsyncClient` instances set `follow_redirects=False`; `verify_check()` disables keep-alive connection pooling, enforces a `4096`-byte streaming limit, and verifies the connected `network_stream` `peername` against the expected proxy IP.
+- **Fail-Closed Proxy Validation**: `backend/proxy_config.py` validates `EGRESS_PROXY_URL` (scheme, hostname, explicit port, no credentials/query/fragment/path) and returns `503` if missing, malformed, or unreachable.
+- **API Hardening**: Per-IP sliding-window rate limiting (`429`), `MAX_QUEUED_SCANS` cap, `SCAN_TIMEOUT_SECONDS` execution timeout, and security response headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`).
+
+## Architecture
 
 ```mermaid
 flowchart LR
-    U[User Browser] -->|React / TanStack Start| FE[Frontend UI :5173]
-    FE -->|Vite Proxy /verify & /scan| BE[FastAPI Backend :8000]
-    BE -->|POST /verify/start & /verify/check| DNS[DNS TXT / .well-known Check]
-    BE -->|POST /scan| LOCK[Async Scan Lock & Queue]
-    LOCK -->|run_full_recon| RECON[pentest_recon.py]
-    RECON -->|Step Events & Logs| BE
-    RECON -->|Summary & Markdown| EXP[explainer.py - Optional]
-    BE -->|GET /scan/id & /export| FE
+    U[User Browser] -->|127.0.0.1:3000| FE[Frontend :3000]
+    FE -->|frontend-backend internal| BE[FastAPI Backend :8000]
+    BE -->|backend-proxy internal| DNS[Unbound DNS :53]
+    BE -->|backend-proxy internal| SQ[Squid Egress Proxy :3128]
+    SQ -->|firstpass-egress| EXT[Public Internet]
+    DNS -->|firstpass-egress| UP[Upstream DNS 1.1.1.1 / 9.9.9.9]
 ```
+
+- **Frontend**: React 19, TypeScript, TanStack Start/Router, Tailwind CSS v4, Nitro (`src/server.ts` forwards `/verify/*` and `/scan*` to `BACKEND_INTERNAL_URL` in production).
+- **Backend**: Python 3.13, FastAPI, Uvicorn, HTTPX, dnspython, BeautifulSoup4.
+- **CI**: GitHub Actions (`.github/workflows/ci.yml`) runs frontend lint/build, backend `unittest`, and `docker compose config -q` / `docker compose build`.
 
 ## Installation and Local Development
 
-### Prerequisites
-
-- Node.js (v20+ recommended) and `npm`
-- Python 3.13+
-
-### 1. Clone the Repository
+### Option 1: Docker Compose (Recommended)
 
 ```bash
-git clone <repository-url>
-cd site-sentinel
+cp .env.example .env
+docker compose up -d --build
+docker compose ps
 ```
 
-### 2. Install Frontend Dependencies
+Access the UI at `http://127.0.0.1:3000`.
+
+### Option 2: Local Development (Without Docker)
 
 ```bash
+# 1. Frontend
 npm install
-```
+npm run dev
 
-### 3. Set Up Backend Virtual Environment & Dependencies
-
-```bash
+# 2. Backend (in a separate terminal)
 cd backend
 python3 -m venv venv
 ./venv/bin/pip install -r requirements.txt
-cd ..
-```
-
-### 4. Start the Backend
-
-```bash
-cd backend
 ./venv/bin/uvicorn backend:app --reload
 ```
 
-The FastAPI server listens on `http://localhost:8000`.
+In local non-Docker mode (`REQUIRE_EGRESS_PROXY=false` by default), the Vite dev server (`:5173`) proxies `/verify` and `/scan` to `http://localhost:8000`.
 
-### 5. Start the Frontend
+## Environment Variables
 
-In a separate terminal from the repository root:
+| Variable | Default | Description |
+|---|---|---|
+| `REQUIRE_EGRESS_PROXY` | `false` (`true` in Docker/Render) | Enforces explicit proxy usage, Unbound DNS, and disables raw TCP / non-proxy subprocesses |
+| `EGRESS_PROXY_URL` | `http://egress-proxy:3128` | Explicit HTTP/HTTPS proxy URL |
+| `DNS_RESOLVER_HOST` | `172.24.0.53` | Unbound DNS resolver IP or service hostname |
+| `CORS_ORIGINS` | `http://localhost:5173,http://localhost:3000` | Comma-separated allowed CORS origins |
+| `RATE_LIMIT_PER_MINUTE` | `30` | Per-IP API rate limit |
+| `MAX_QUEUED_SCANS` | `10` | Maximum concurrent/queued scans |
+| `SCAN_TIMEOUT_SECONDS` | `300` | Maximum scan execution duration |
+| `ANTHROPIC_API_KEY` | *(empty)* | Optional key for `backend/explainer.py` plain-English enrichment |
+
+## Testing
 
 ```bash
-npm run dev
-```
+# Backend unit & integration tests (mocked DNS/HTTP/recon)
+backend/venv/bin/python -m unittest discover -s backend -p 'test_*.py' -v
 
-The frontend dev server runs on `http://localhost:5173` and proxies `/verify` and `/scan` requests to `http://localhost:8000` (configured in `vite.config.ts`).
-
-### Running Tests and Production Build
-
-```bash
-# Backend unit and integration tests
-cd backend && ./venv/bin/python -m unittest test_backend.py -v
-
-# Frontend production build
+# Frontend lint & production build
+npm run lint
 npm run build
+
+# Docker Compose validation
+docker compose config -q
 ```
 
-## Environment Configuration
+## Current Project Status & Limitations
 
-The backend loads environment variables from `.env` via `python-dotenv` if present.
-
-| Variable            | Required | Description                                                                                                                                                                                |
-| ------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `ANTHROPIC_API_KEY` | No       | Optional API key used by `backend/explainer.py` to generate additional plain-English finding explanations. When unset, structured findings are still extracted directly from scan results. |
-
-Never commit `.env` files or real API keys to version control.
-
-## Security and Authorization
-
-- **Domain-Control Verification**: FirstPass enforces domain verification before allowing any scan (`POST /scan` returns `403 Forbidden` for unverified domains). Verification checks either a `_pentest-verify.<domain>` DNS TXT record or `https://<domain>/.well-known/pentest-verify.txt` with redirects disabled (`follow_redirects=False`).
-- **Control vs. Legal Authorization**: Proving technical control over a domain is not a substitute for legal authorization. Users must ensure they own the target or have explicit written permission from the asset owner before running scans.
-
-## Current Project Status
-
-- **Implemented**:
-  - Domain verification flow (`/verify/start`, `/verify/check`)
-  - Gated scan execution (`POST /scan`, `GET /scan/{scan_id}`)
-  - Real-time step progress tracking, live logs, and route discovery counts
-  - Deterministic security posture calculation and severity/coverage cards
-  - Empty states for clean and incomplete scans
-  - JSON report export (`GET /scan/{scan_id}/export`)
-  - Backend unit/integration test suite (`backend/test_backend.py`)
-- **In Progress**:
-  - Persistent database storage (currently uses in-memory stores in `backend/backend.py`)
-- **Planned**:
-  - User authentication and scan history persistence
-  - Scheduled recurring scans
-
-## Screenshots
-
-| Scan Configuration        | Live Scan Progress                | Security Report                   |
-| ------------------------- | --------------------------------- | --------------------------------- |
-| ![Scan Form](v2-form.png) | ![Live Scanning](v2-scanning.png) | ![Security Report](v2-report.png) |
-
-## Future Improvements
-
-- Replace in-memory `SCANS` and `VERIFIED` stores with a persistent database (e.g., PostgreSQL or SQLite).
-- Add user accounts and team workspaces for managing multiple verified domains.
-- Support PDF and Markdown report downloads alongside JSON export.
+- **Working**: Domain verification, per-scan token authorization, live step progress, deterministic posture & severity/coverage cards, JSON export, SSRF/proxy/DNS hardening, Docker Compose isolation, and 20 backend unit/integration tests.
+- **Partially Implemented / Disabled under Proxy Policy**: External CLI recon tools (`nuclei`, `nmap`, `subfinder`, etc.) and raw TCP `tls_cert` are disabled when `REQUIRE_EGRESS_PROXY=true`.
+- **In-Memory Storage**: `VERIFY_TOKENS`, `VERIFIED`, and `SCANS` are stored in-memory and reset on backend restart.
+- **Render Deployment**: `render.yaml` Blueprint is prepared for paid Render Private Services (`plan: starter`), but has **not** been deployed or runtime-tested on live Render infrastructure. Unlike local Docker `internal: true` networks, Render Private Services share a private network without host-level firewall egress isolation.
+- **DNS Rebinding**: `dns-resolver` and `egress-proxy` perform separate DNS lookups; Squid's `blocked_dst` ACL is the connection-time boundary.
 
 ## Disclaimer
 
-FirstPass is intended strictly for authorized security testing and educational use. You are solely responsible for obtaining proper authorization before scanning any domain or web application. The authors and contributors are not liable for any misuse or damage caused by unauthorized scanning.
+FirstPass is intended strictly for authorized security testing and educational use. You are solely responsible for obtaining explicit permission before scanning any domain.
 
 ## License
 

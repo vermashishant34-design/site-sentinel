@@ -1,42 +1,66 @@
-# Testing & Verification Guide
+# FirstPass Testing & Verification Guide
 
-## 1. Testing Frameworks
+This document records the automated and manual verification of **FirstPass** based on actual test runs in this repository.
 
-- **Backend**: Python `unittest` with FastAPI `TestClient` (`backend/test_backend.py`).
-- **Frontend**: ESLint (`npm run lint`) and Vite/TanStack Start production build (`npm run build`).
-- **Containers**: `docker compose config -q` and `docker compose build`.
+## 1. Testing Environment & Prerequisites
 
-## 2. Running Automated Tests
+- **Backend**: Python 3.13.5 (`backend/venv/bin/python`), `unittest`, FastAPI `TestClient` (`backend/test_backend.py`)
+- **Frontend**: Node.js, `npm run lint` (`eslint .`), `npm run build` (`vite build`)
+- **Containers**: Docker Compose (`docker compose config -q`)
 
-### Backend Unit & Integration Tests
-
-```bash
-cd backend
-./venv/bin/python -m unittest test_backend.py -v
-```
-
-Covered scenarios (using mocked `pentest_recon` and `socket.getaddrinfo` — no external targets):
-
-- `test_health_and_security_headers`: Verifies `/health` returns `200` and security headers (`X-Content-Type-Options`, `X-Frame-Options`).
-- `test_ssrf_blocks_localhost_and_private_ips`: Verifies `localhost`, `127.0.0.1`, `169.254.169.254`, `10.0.0.1`, `internal.local`, and `file://` are rejected with `400`.
-- `test_ssrf_blocks_dns_resolving_to_private_ip`: Verifies DNS resolution to `127.0.0.1` is blocked with `400`.
-- `test_scan_requires_domain_verification`: Verifies unverified domains receive `403 Forbidden`.
-- `test_unknown_scan_returns_404`: Verifies unknown scan IDs return `404`.
-- `test_export_blocked_while_running`: Verifies `/scan/{id}/export` returns `409 Conflict` while a scan is running.
-- `test_posture_calculation_variants`: Verifies all 6 posture states (`Scan failed`, `Scan incomplete`, `Critical issues found`, `High-risk issues found`, `Issues requiring attention`, `No issues detected in completed checks`).
-- `test_progress_never_100_until_done`: Verifies progress is capped below `100` while `status == "running"`.
-- `test_full_scan_with_critical_findings_and_export`: Verifies end-to-end scan state, step updates, severity counts, route counts, and JSON export.
-
-### Frontend Lint & Build
+## 2. Commands to Execute Tests
 
 ```bash
+# Backend unit & integration tests (mocked DNS/HTTP/recon)
+backend/venv/bin/python -m unittest discover -s backend -p 'test_*.py' -v
+
+# Python compilation check
+backend/venv/bin/python -m py_compile backend/backend.py backend/pentest_recon.py backend/proxy_config.py backend/explainer.py backend/test_backend.py
+
+# Frontend lint & production build
 npm run lint
 npm run build
+
+# Docker Compose configuration validation
+docker compose config -q
 ```
 
-## 3. Manual Testing Checklist
+## 3. Automated Backend Test Results (`backend/test_backend.py`)
 
-1. Submit an unverified domain → confirm verification token instructions appear.
-2. Submit `127.0.0.1` or `169.254.169.254` → confirm `400` error is displayed.
-3. Start a verified scan → confirm steps transition `pending` → `running` → `completed` and progress never hits `100%` before completion.
-4. Click `Export report` after completion → confirm JSON file downloads with target, timestamp, checks, routes, and findings.
+**Result**: **20/20 passed**, 0 failed, 0 skipped.
+
+| Test Name | Category | Observed HTTP Status / Outcome |
+|---|---|---|
+| `test_health_and_security_headers` | API / Headers | `200 OK` (`/health`, `nosniff`, `DENY`) |
+| `test_scan_requires_domain_verification` | Authorization | `403 Forbidden` |
+| `test_scan_access_requires_valid_token` | Auth / Export | `401 Unauthorized` (missing), `403 Forbidden` (invalid), `200 OK` (valid) |
+| `test_unknown_scan_returns_404` | API | `404 Not Found` |
+| `test_export_blocked_while_running` | Export | `409 Conflict` |
+| `test_ssrf_blocks_localhost_and_private_ips` | SSRF | `400 Bad Request` (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`, `169.254.169.254`, `10.0.0.1`, `fd00::1`, `metadata.google.internal`, `ftp://`, `gopher://`, `file://`) |
+| `test_ssrf_blocks_dns_resolving_to_private_ip` | SSRF | `400 Bad Request` |
+| `test_ssrf_blocks_dns_rebinding_during_verify_check` | SSRF / TOCTOU | `400 Bad Request` |
+| `test_public_domain_allowed_for_verify_start` | Verification | `200 OK` |
+| `test_verify_check_does_not_follow_redirects_or_leak_timeout` | Redirects | `200 OK` (`verified: false`, `follow_redirects=False`) |
+| `test_verify_check_blocks_unapproved_peer_ip_and_oversized_stream` | Peer IP / Size | `400 Bad Request` (bad peer IP, `>4096` bytes, missing `peername`) |
+| `test_verify_check_fails_closed_on_missing_or_malformed_proxy_url` | Proxy Config | `503 Service Unavailable` |
+| `test_scan_fails_closed_when_egress_proxy_required_but_missing` | Proxy Config | `503 Service Unavailable` |
+| `test_scan_fails_closed_when_egress_proxy_unreachable` | Proxy Health | `503 Service Unavailable` |
+| `test_dns_nonameservers_returns_503_and_partial_dns_records_preserved` | DNS | `503 Service Unavailable` + partial `dns_records()` preserved |
+| `test_client_fails_closed_without_proxy_url_and_dns_records_reports_errors` | Proxy / DNS | `RuntimeError` + `DNS resolver unavailable` |
+| `test_recon_disables_redirects_raw_tcp_and_non_proxy_subprocesses` | Recon Policy | `follow_redirects=False`, `tls_cert` `RuntimeError`, `disabled_by_policy=True` |
+| `test_posture_calculation_variants` | Report Logic | All 6 posture states verified |
+| `test_progress_never_100_until_done` | Progress Logic | Progress `< 100` while `running`, `100` when `done` |
+| `test_full_scan_with_critical_findings_and_export` | Integration | `200 OK` (`/scan/{id}` & `/export`), `Critical issues found` |
+
+## 4. Frontend & Configuration Validation
+
+- **`npm run lint`**: **Passed** (0 errors, 6 `react-refresh/only-export-components` warnings in `src/components/ui/*`).
+- **`npm run build`**: **Passed** (client, SSR, and Nitro bundles built cleanly).
+- **`docker compose config -q`**: **Passed**.
+- **`git diff --check`**: **Passed** (exit code `0`).
+
+## 5. Tests Requiring Live Docker / External Infrastructure (Not Executed in Sandbox)
+
+- Live `docker compose up -d --build` container startup and health checks (`egress-proxy`, `dns-resolver`, `backend`, `frontend`).
+- Live Squid `blocked_dst` ACL enforcement (`http://127.0.0.1`, `http://169.254.169.254` returning `403`).
+- Live Render Blueprint deployment (`render.yaml`).
